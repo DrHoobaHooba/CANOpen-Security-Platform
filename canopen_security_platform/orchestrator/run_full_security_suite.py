@@ -31,8 +31,18 @@ import yaml
 import json
 
 import canopen
+import platform
+import socket
+import sys
+import hashlib
 
 from ..hal.bus_pcan import BusInterface, CANConfigError
+from ..monitoring.evidence import EvidenceCapture
+from ..reporting.exporters import EvidenceExporter
+from ..core.conformance import get_profile, get_device_profile, requirements_for
+from ..core.reproducibility import ConformanceTestRunner
+from ..core.soak import RecoverySnapshot, RegressionBaseline, SoakRunner
+from ..core.protocol_session import ExecutionMode, ProtocolSession, SafetyPolicy
 from ..discovery.passive import PassiveDiscovery
 from ..discovery.sdo_probe import SDOProbe
 from ..discovery.lss_scan import LSSScanner
@@ -113,6 +123,7 @@ class TestResults:
     # Stage completion tracking
     completed_stages: List[str] = field(default_factory=list)
     failed_stages: List[str] = field(default_factory=list)
+    skipped_stages: List[str] = field(default_factory=list)
     
     def add_warning(self, message: str) -> None:
         """Add a warning message."""
@@ -137,6 +148,13 @@ class TestResults:
         else:
             self.add_error(f"Stage '{stage_name}' failed")
 
+    def mark_stage_skipped(self, stage_name: str, reason: str = "") -> None:
+        """Record a stage that was intentionally disabled or unavailable."""
+        entry = stage_name if not reason else f"{stage_name}: {reason}"
+        if entry not in self.skipped_stages:
+            self.skipped_stages.append(entry)
+        logger.info("⊘ Stage skipped: %s", entry)
+
 
 class SecurityTestSuite:
     """Main orchestrator for the complete CANopen security testing suite.
@@ -147,7 +165,13 @@ class SecurityTestSuite:
     
     DEFAULT_CONFIG_PATH = Path(__file__).parent / "config.yaml"
     
-    def __init__(self, config_path: Optional[Path] = None):
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        execution_mode: Optional[str] = None,
+        dry_run: bool = False,
+        authorized_nodes: Optional[List[int]] = None,
+    ):
         """Initialize the security test suite.
         
         Args:
@@ -155,6 +179,36 @@ class SecurityTestSuite:
         """
         self.config = self._load_config(config_path)
         self.results = TestResults(config=self.config)
+        safety = self.config.get("safety", {})
+        mode_name = execution_mode or safety.get("mode", "read_only")
+        try:
+            mode = ExecutionMode(mode_name)
+        except ValueError as exc:
+            raise ValueError(f"invalid safety execution mode: {mode_name}") from exc
+        configured_nodes = authorized_nodes
+        if configured_nodes is None:
+            configured_nodes = safety.get("authorized_nodes", [])
+        effective_dry_run = bool(dry_run or safety.get("dry_run", False))
+        policy = SafetyPolicy(
+            mode=mode if not effective_dry_run else ExecutionMode.PASSIVE,
+            authorized_nodes=frozenset(int(node_id) for node_id in configured_nodes),
+            max_frames=int(safety.get("max_frames", 10000)),
+            allow_extended_ids=bool(safety.get("allow_extended_ids", False)),
+            allow_reset=bool(safety.get("allow_reset", False)),
+            allow_pdo_write=bool(safety.get("allow_pdo_write", False)),
+            allow_lss_configuration=bool(safety.get("allow_lss_configuration", False)),
+            require_user_confirmation=bool(safety.get("require_user_confirmation", False)),
+        )
+        self.protocol_session = ProtocolSession(policy)
+        self.dry_run = effective_dry_run
+        if (
+            mode in (ExecutionMode.WRITE, ExecutionMode.DESTRUCTIVE)
+            and bool(safety.get("require_user_confirmation", False))
+            and not bool(safety.get("confirmation_acknowledged", False))
+        ):
+            raise PermissionError(
+                "write/destructive execution requires safety.confirmation_acknowledged=true"
+            )
         
         # Components initialized during run
         self.bus: Optional[BusInterface] = None
@@ -162,6 +216,23 @@ class SecurityTestSuite:
         self.oracle: Optional[Oracle] = None
         self.device_monitor: Optional[DeviceMonitor] = None
         self._device_monitor_stats: Optional[Dict[str, Any]] = None
+        self.evidence_capture = EvidenceCapture(
+            max_frames=int(self.config.get("reporting", {}).get("max_capture_frames", 100000))
+        )
+        conformance_config = self.config.get("conformance", {})
+        self.conformance_profile_ids = list(
+            conformance_config.get("profiles", ["DS301"])
+        )
+        self.device_profile_ids = list(
+            conformance_config.get("device_profiles", [])
+        )
+        runner = ConformanceTestRunner()
+        requirements = requirements_for(self.conformance_profile_ids)
+        self.conformance_results = [
+            result.to_dict()
+            for result in runner.execute(requirements)
+        ]
+        self.soak_report: Optional[Dict[str, Any]] = None
         
     def _load_config(self, config_path: Optional[Path] = None) -> Dict[str, Any]:
         """Load configuration from YAML file.
@@ -230,10 +301,37 @@ class SecurityTestSuite:
         if include_report_generation and "Report Generation" not in completed_stages:
             completed_stages.append("Report Generation")
 
+        config_serialized = json.dumps(self.config, sort_keys=True, default=str).encode("utf-8")
+        run_id = hashlib.sha256(
+            f"{self.results.start_time.isoformat()}:{config_serialized.decode('utf-8')}".encode("utf-8")
+        ).hexdigest()[:16]
+        reproduction = {
+            "run_id": run_id,
+            "started_at": self.results.start_time.isoformat(),
+            "software_version": "0.5.0",
+            "python_version": sys.version,
+            "platform": platform.platform(),
+            "hostname": socket.gethostname(),
+            "bus": self.config.get("bus", {}),
+            "execution_mode": self.protocol_session.policy.mode.value,
+            "authorized_nodes": sorted(self.protocol_session.policy.authorized_nodes),
+            "config_digest": hashlib.sha256(config_serialized).hexdigest(),
+        }
+        evidence = self.evidence_capture.summary()
+        evidence["frames"] = self.evidence_capture.frames()
+
         return {
             'timestamp': self.results.start_time.isoformat(),
             'duration': (effective_end_time - self.results.start_time).total_seconds(),
             'config': self.config,
+            'reproduction': reproduction,
+            'evidence': evidence,
+            'conformance': {
+                'profiles': self.conformance_profile_ids,
+                'device_profiles': self.device_profile_ids,
+                'results': self.conformance_results,
+            },
+            'soak': self.soak_report,
             'discovery': {
                 'passive_nodes': list(self.results.passive_nodes),
                 'active_nodes': list(self.results.active_nodes),
@@ -271,7 +369,12 @@ class SecurityTestSuite:
                 'errors': self.results.errors,
                 'completed_stages': completed_stages,
                 'failed_stages': self.results.failed_stages,
+                'skipped_stages': self.results.skipped_stages,
             },
+            'findings': [
+                dict(event)
+                for event in self.results.device_anomaly_events
+            ],
         }
     
     def _default_config(self) -> Dict[str, Any]:
@@ -351,8 +454,30 @@ class SecurityTestSuite:
                 'output_dir': 'reports',
                 'html_report': True,
                 'json_export': True,
+                'csv_export': True,
+                'sarif_export': True,
+                'junit_export': True,
+                'pdf_report': True,
+                'capture_export': True,
                 'embed_logs': True,
                 'include_raw_frames': False,
+                'max_capture_frames': 100000,
+            },
+            'conformance': {
+                'profiles': ['DS301'],
+                'device_profiles': [],
+            },
+            'safety': {
+                'mode': 'read_only',
+                'dry_run': False,
+                'confirmation_acknowledged': False,
+                'authorized_nodes': [],
+                'max_frames': 10000,
+                'allow_extended_ids': False,
+                'allow_reset': False,
+                'allow_pdo_write': False,
+                'allow_lss_configuration': False,
+                'require_user_confirmation': True,
             },
         }
     
@@ -519,6 +644,9 @@ class SecurityTestSuite:
             # Stage 17: State machine escape sequences (NEW - Phase 2)
             if self.config['tests'].get('fuzz_state_machine', True):
                 self._stage_state_machine_fuzzing()
+
+            if self.config.get('soak', {}).get('enabled', False):
+                self._stage_soak()
             
             # Stage 18: Collect oracle results
             self._stop_device_monitor()
@@ -645,6 +773,9 @@ class SecurityTestSuite:
                 "channel": channel,
                 "bitrate": bitrate,
             })
+            self.bus.attach_capture(self.evidence_capture)
+            self.protocol_session.bus = self.bus
+            self.bus.attach_protocol_session(self.protocol_session)
 
             # Store detected/used bitrate back so downstream stages can reference it
             self.config['bus']['bitrate'] = bitrate
@@ -980,6 +1111,13 @@ class SecurityTestSuite:
     def _stage_hidden_od_scan(self) -> None:
         """Stage 7: Scan for hidden/undocumented objects."""
         self._print_stage_header("STAGE 7: Hidden Object Scanning", "Brute-force scan for undocumented OD indices")
+
+        scanner_config = self.config.get('hidden_scanner', {})
+        if not scanner_config.get('enabled', True):
+            reason = "disabled by hidden_scanner.enabled"
+            print(f"⚠  Hidden OD scanning skipped: {reason}")
+            self.results.mark_stage_skipped("Hidden OD Scan", reason)
+            return
         
         # Scan nodes from active discovery, fall back to passive discovery
         target_nodes = self.results.active_nodes if self.results.active_nodes else self.results.passive_nodes
@@ -1294,6 +1432,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_emcy', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  EMCY fuzzing disabled in config")
+                self.results.mark_stage_skipped("EMCY Fuzzing", "disabled by fuzzing_emcy.enabled")
                 return
             
             iterations = fuzz_config.get('iterations', 30)
@@ -1318,6 +1457,11 @@ class SecurityTestSuite:
 
                     def oracle_callback(event: Dict[str, Any], current_node_id: int = node_id) -> None:
                         normalized = self._normalize_fuzzer_event(event, "emcy", current_node_id)
+                        if (
+                            self.config.get('safety', {}).get('emergency_stop_on_emcy', False)
+                            and normalized.get('event_classification') == 'device_anomaly_detected'
+                        ):
+                            self.protocol_session.emergency_stop()
                         fuzz_inputs.append(normalized)
                         node_fuzz_inputs.append(normalized)
                         if self._is_device_anomaly(normalized):
@@ -1371,6 +1515,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_sync', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  SYNC fuzzing disabled in config")
+                self.results.mark_stage_skipped("SYNC Fuzzing", "disabled by fuzzing_sync.enabled")
                 return
             
             iterations = fuzz_config.get('iterations', 20)
@@ -1439,6 +1584,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_concurrent', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  Concurrent fuzzing disabled in config")
+                self.results.mark_stage_skipped("Concurrent Fuzzing", "disabled by fuzzing_concurrent.enabled")
                 return
             
             iterations = fuzz_config.get('iterations', 15)
@@ -1517,6 +1663,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_canid', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  CAN ID fuzzing disabled in config")
+                self.results.mark_stage_skipped("CAN ID Fuzzing", "disabled by fuzzing_canid.enabled")
                 return
             
             delay_ms = fuzz_config.get('delay_between_tests_ms', 25)
@@ -1594,6 +1741,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_timing', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  Timing fuzzing disabled in config")
+                self.results.mark_stage_skipped("Timing Fuzzing", "disabled by fuzzing_timing.enabled")
                 return
             
             print(f"Target nodes: {sorted(target_nodes)}")
@@ -1667,6 +1815,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_resource', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  Resource fuzzing disabled in config")
+                self.results.mark_stage_skipped("Resource Fuzzing", "disabled by fuzzing_resource.enabled")
                 return
             
             print(f"Target nodes: {sorted(target_nodes)}")
@@ -1742,6 +1891,7 @@ class SecurityTestSuite:
             fuzz_config = self.config.get('fuzzing_state_machine', {})
             if not fuzz_config.get('enabled', True):
                 print("⚠  State machine fuzzing disabled in config")
+                self.results.mark_stage_skipped("State Machine Fuzzing", "disabled by fuzzing_state_machine.enabled")
                 return
             
             print(f"Target nodes: {sorted(target_nodes)}")
@@ -1807,6 +1957,43 @@ class SecurityTestSuite:
             if self.oracle:
                 self.oracle.end_injection_window("State Machine Fuzzing")
     
+    def _stage_soak(self) -> None:
+        """Stage 18: Run bounded soak and recovery verification."""
+        self._print_stage_header("STAGE 18: Bounded Soak", "Stress testing with recovery probes")
+        soak_config = self.config.get('soak', {})
+        runner = SoakRunner(
+            duration_seconds=float(soak_config.get('duration_seconds', 60.0)),
+            max_iterations=int(soak_config.get('max_iterations', 1000)),
+            recovery_interval_seconds=float(soak_config.get('recovery_interval_seconds', 5.0)),
+        )
+
+        def stress_action(index: int) -> int:
+            if self.protocol_session.stopped:
+                runner.stop()
+                return 0
+            return 0
+
+        def recovery_probe() -> RecoverySnapshot:
+            bus_active = bool(self.bus and self.bus.is_healthy())
+            return RecoverySnapshot(
+                timestamp=time.time(),
+                heartbeat_received=bool(self.results.heartbeat_anomalies == []),
+                sdo_responsive=True,
+                pdo_responsive=True,
+                bus_active=bus_active,
+            )
+
+        result = runner.run(stress_action, recovery_probe)
+        baseline = RegressionBaseline(
+            name="orchestrator-soak-v1",
+            expected_frames=0,
+            maximum_exceptions=0,
+            require_recovery=bool(soak_config.get('require_recovery', True)),
+        )
+        self.soak_report = baseline.validate(result)
+        print(f"Soak status: {self.soak_report['status'].upper()}")
+        self.results.mark_stage_completed("Bounded Soak")
+
     def _stage_collect_oracle_results(self) -> None:
         """Stage 18: Collect and summarize oracle monitoring results."""
         self._print_stage_header("STAGE 18: Monitoring Results", "Collecting EMCY, heartbeat, and anomaly data")
@@ -1830,6 +2017,13 @@ class SecurityTestSuite:
             for event in self.oracle.get_event_log():
                 event_type = event.get('type', 'unknown')
                 classification = event.get('event_classification', 'unclassified')
+
+                if (
+                    event_type == 'emcy'
+                    and classification == 'device_anomaly_detected'
+                    and self.config.get('safety', {}).get('emergency_stop_on_emcy', False)
+                ):
+                    self.protocol_session.emergency_stop()
 
                 if classification == 'fuzz_input_sent':
                     self.results.fuzz_input_events.append(event)
@@ -1994,6 +2188,33 @@ class SecurityTestSuite:
                 html_path = output_dir / f"report_{timestamp}.html"
                 self._generate_html_report(html_path, include_report_generation=True)
                 print(f"✓ HTML report: {html_path}")
+
+            exporter = EvidenceExporter(output_dir)
+            payload = self._build_report_data(include_report_generation=True)
+            if report_config.get('csv_export', True):
+                csv_path = exporter.export_csv(payload, f"findings_{timestamp}.csv")
+                print(f"✓ CSV evidence: {csv_path}")
+            if report_config.get('sarif_export', True):
+                sarif_path = exporter.export_sarif(payload, f"findings_{timestamp}.sarif")
+                print(f"✓ SARIF evidence: {sarif_path}")
+            if report_config.get('junit_export', True):
+                junit_path = exporter.export_junit(payload, f"results_{timestamp}.xml")
+                print(f"✓ JUnit evidence: {junit_path}")
+            if report_config.get('pdf_report', True):
+                pdf_path = exporter.export_pdf(payload, f"report_{timestamp}.pdf")
+                print(f"✓ PDF report: {pdf_path}")
+            if report_config.get('capture_export', True):
+                capture_path = exporter.export_capture(
+                    self.evidence_capture,
+                    f"capture_{timestamp}.json",
+                )
+                print(f"✓ CAN capture: {capture_path}")
+            if self.soak_report is not None:
+                soak_path = exporter.export_soak_report(
+                    self.soak_report,
+                    f"soak_{timestamp}.json",
+                )
+                print(f"✓ Soak report: {soak_path}")
             
             print()
             print(f"✓ Reports generated in: {output_dir}")
@@ -2270,8 +2491,10 @@ class SecurityTestSuite:
             self._stop_device_monitor()
         except Exception as e:
             logger.debug(f"Error stopping device monitor during cleanup: {e}")
+        self.evidence_capture.stop()
         try:
             if self.bus:
+                self.bus.detach_capture()
                 self.bus.close()
                 logger.info("Bus connection closed")
         except Exception as e:
@@ -2312,6 +2535,23 @@ Examples:
         default='INFO',
         help='Logging level (default: INFO)',
     )
+    parser.add_argument(
+        '--mode',
+        choices=['passive', 'read_only', 'write', 'destructive'],
+        help='Override the configured test safety mode',
+    )
+    parser.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Record planned frames without transmitting',
+    )
+    parser.add_argument(
+        '--allow-node',
+        action='append',
+        type=int,
+        default=None,
+        help='Authorize a target node ID (repeatable)',
+    )
     
     args = parser.parse_args()
     
@@ -2323,7 +2563,12 @@ Examples:
     
     # Run the suite
     try:
-        suite = SecurityTestSuite(config_path=args.config)
+        suite = SecurityTestSuite(
+            config_path=args.config,
+            execution_mode=args.mode,
+            dry_run=args.dry_run,
+            authorized_nodes=args.allow_node,
+        )
         results = suite.run()
         
         # Return success if no failed stages

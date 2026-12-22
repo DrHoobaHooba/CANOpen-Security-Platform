@@ -9,6 +9,8 @@ from typing import List, Tuple, Optional, Dict, Any, Set
 import time
 
 import canopen
+import can
+from ..core.lss_session import LSSIdentity, LSSSession
 
 from ..utils.logging_utils import get_logger
 
@@ -45,6 +47,7 @@ class LSSScanner:
             raise TypeError(f"network must be canopen.Network, got {type(network)}")
 
         self.network = network
+        self.protocol = LSSSession()
 
         # Try to use built-in LSS master
         try:
@@ -64,6 +67,7 @@ class LSSScanner:
 
         self.discovered_nodes: Dict[int, Identity] = {}
         self.next_available_node_id = 1
+        self.candidates: List[Identity] = []
         self.scan_stats: Dict[str, Any] = {
             "identities_found": 0,
             "node_ids_assigned": 0,
@@ -121,6 +125,16 @@ class LSSScanner:
         self.scan_stats["scan_duration"] = time.time() - start_time
         return results
 
+    def set_scan_candidates(self, candidates: List[Identity]) -> None:
+        """Set bounded selective-mode identities for a manual fallback scan."""
+        validated: List[Identity] = []
+        for candidate in candidates:
+            if not isinstance(candidate, tuple) or len(candidate) != 4:
+                raise ValueError("candidate identity must contain 4 integers")
+            identity = LSSIdentity(*candidate)
+            validated.append(identity.tuple())
+        self.candidates = validated
+
     def _try_native_lss_scan(self) -> Optional[List[Identity]]:
         """Try to use native python-canopen LSS scanning.
 
@@ -172,64 +186,40 @@ class LSSScanner:
         timeout: float,
         start_time: float,
     ) -> List[Identity]:
-        """Perform binary search on LSS identity to find all nodes.
+        """Probe known identities using DS305 selective and inquiry frames."""
+        bus = getattr(self.network, "bus", None)
+        if bus is None:
+            logger.warning("LSS fallback requires a bound python-can network bus")
+            return []
 
-        This is a simplified implementation. A full LSS fast-scan would implement
-        the full protocol-defined bit-by-bit selection mechanism per DS305.
+        identities: List[Identity] = []
 
-        For production use, integrate with full LSS protocol:
-        1. Enter selective mode
-        2. Recursively mask MSBs and query
-        3. When single node matched, read full identity
-        4. Exit selective mode and repeat
+        try:
+            self.protocol.enter_configuration()
+        except Exception:
+            pass
 
-        Args:
-            timeout: Total scan timeout in seconds
-            start_time: Scan start time
-
-        Returns:
-            List of discovered identities
-        """
-        results: List[Identity] = []
-
-        # Simplified: attempt to discover via common vendor/product combinations
-        # In production, implement full LSS "bit by bit least significant bit first" procedure
-
-        logger.debug("Binary search on identity (simplified implementation)")
-
-        # Check timeout
-        if time.time() - start_time > timeout:
-            logger.debug("Scan timeout reached before binary search complete")
-            return results
-
-        # Query some common device vendors (for demo purposes)
-        # Real implementation would exhaustively search via LSS protocol
-        common_identities = [
-            (0x00000000, 0, 0, 0),  # Null identity (may exist)
-            (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF),  # All bits set
-        ]
-
-        for vendor_id, product_code, revision, serial in common_identities:
+        for identity in self.candidates:
             if time.time() - start_time > timeout:
                 break
 
-            try:
-                # Try to query this specific identity
-                # (simplified - real implementation uses LSS protocol)
-                logger.debug(
-                    "Attempting to query identity: vendor=0x%08X product=0x%08X",
-                    vendor_id, product_code
-                )
-                # Query would happen here via LSS protocol
-                # For now, just track that we attempted it
-            except Exception as e:
-                logger.debug("Failed to query identity: %s", e)
+            identity_object = LSSIdentity(*identity)
+            for frame in self.protocol.select_identity(identity_object):
+                bus.send(frame)
+                response = bus.recv(timeout=min(0.05, max(0.001, timeout / 32)))
+                if response is not None and response.arbitration_id == self.LSS_PROD_ID:
+                    continue
 
-        logger.info(
-            "Binary search completed with %d identities found in %.1fs",
-            len(results), time.time() - start_time
-        )
-        return results
+            identify = self.protocol.identify_remote_slave()
+            bus.send(identify)
+            response = bus.recv(timeout=min(0.1, max(0.001, timeout / 10)))
+            if response is not None and response.arbitration_id == self.LSS_PROD_ID:
+                if identity not in identities:
+                    identities.append(identity)
+
+        self.protocol.exit_configuration()
+        self.scan_stats["candidate_identities_completed"] = len(self.candidates)
+        return identities
 
     def query_any_device(self, timeout: float = 1.0) -> bool:
         """Query if any LSS node is in selective mode.
@@ -287,15 +277,25 @@ class LSSScanner:
         )
 
         try:
+            self.protocol.enter_configuration()
+            self.protocol.select_identity(
+                LSSIdentity(vendor_id, product_code, revision, serial)
+            )
+            self.protocol.configure_node_id(node_id)
+
             if self.lss and hasattr(self.lss, "configure_node_id"):
                 self.lss.configure_node_id(node_id=node_id)
 
                 if confirm and hasattr(self.lss, "store_configuration"):
                     self.lss.store_configuration()
+                    self.protocol.store_configuration()
+                else:
+                    self.protocol.store_configuration() if confirm else None
 
                 logger.info("Successfully assigned node ID %d", node_id)
                 self.discovered_nodes[node_id] = identity
                 self.scan_stats["node_ids_assigned"] += 1
+                self.protocol.exit_configuration()
                 return True
         except Exception as e:
             logger.error(

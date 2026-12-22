@@ -13,6 +13,9 @@ from typing import Optional, Tuple
 
 import can
 import canopen
+from .. import __version__
+
+from ..core.protocol_session import ExecutionMode, ProtocolSession, SafetyPolicy
 
 from ..utils.logging_utils import configure_logging, get_logger, enable_debug
 from ..hal.bus_pcan import BusInterface
@@ -104,6 +107,48 @@ def main() -> int:
         action="store_true",
         help="Detect available CAN interfaces and exit",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["passive", "read_only", "write", "destructive"],
+        default="read_only",
+        help="Safety execution mode (default: read_only)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Record planned frames without transmitting",
+    )
+    parser.add_argument(
+        "--allow-node",
+        action="append",
+        type=int,
+        default=[],
+        help="Authorize a target node ID (repeatable)",
+    )
+    parser.add_argument(
+        "--profile",
+        action="append",
+        choices=[
+            "DS301",
+            "DS305",
+            "DS402",
+            "CANOPEN-IO",
+            "CANOPEN-IOT",
+            "CANOPEN-LIFT",
+            "CANOPEN-MOTOR",
+            "CANOPEN-BMS",
+            "CANOPEN-CONVERTER",
+            "BATTERY",
+            "TRACTION",
+        ],
+        default=[],
+        help="Conformance or device profile to apply (repeatable)",
+    )
 
     # Subcommands
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -189,6 +234,22 @@ def main() -> int:
         help="Run LSS fuzzing attack",
     )
 
+    virtual_hil = subparsers.add_parser(
+        "virtual-hil",
+        help="Run a virtual-CAN hardware-in-the-loop smoke test",
+    )
+    virtual_hil.add_argument(
+        "--frames",
+        type=int,
+        default=10,
+        help="Number of NMT/SDO/SYNC smoke frames (default: 10)",
+    )
+    virtual_hil.add_argument(
+        "--output",
+        type=str,
+        help="Save virtual-HIL evidence to JSON",
+    )
+
     # Help command
     subparsers.add_parser(
         "help",
@@ -235,6 +296,20 @@ def main() -> int:
         }
 
         bus = BusInterface(config=bus_config)
+        mode = ExecutionMode.PASSIVE if args.dry_run else ExecutionMode(args.mode)
+        protocol_session = ProtocolSession(
+            SafetyPolicy(
+                mode=mode,
+                authorized_nodes=frozenset(args.allow_node),
+                allow_reset=args.mode == "destructive",
+                allow_pdo_write=args.mode in ("write", "destructive"),
+                allow_lss_configuration=args.mode == "destructive",
+            ),
+            bus=bus,
+        )
+        bus.attach_protocol_session(protocol_session)
+        for profile_id in args.profile:
+            logger.info("Applying CANopen profile: %s", profile_id)
         network = canopen.Network()
 
         if args.command == "enumerate":
@@ -258,6 +333,9 @@ def main() -> int:
         elif args.command == "fuzz-lss":
             return cmd_fuzz_lss(bus, network, args)
 
+        elif args.command == "virtual-hil":
+            return cmd_virtual_hil(args)
+
         elif args.command == "help":
             parser.print_help()
             return 0
@@ -272,6 +350,52 @@ def main() -> int:
 
     finally:
         bus.close()
+
+
+def cmd_virtual_hil(args) -> int:
+    """Run a virtual-CAN exchange smoke test and save evidence."""
+    from ..core.hil import VirtualCANHarness
+
+    if args.frames <= 0:
+        raise ValueError("--frames must be positive")
+
+    channel = f"cansec-virtual-hil-{args.frames}"
+    with VirtualCANHarness(channel=channel, bitrate=args.bitrate) as harness:
+        for index in range(args.frames):
+            if index % 3 == 0:
+                frame = can.Message(
+                    arbitration_id=0x80,
+                    data=b"\x00",
+                    is_extended_id=False,
+                )
+            elif index % 3 == 1:
+                frame = can.Message(
+                    arbitration_id=0x60A,
+                    data=b"\x40\x00\x10\x00\x00\x00\x00\x00",
+                    is_extended_id=False,
+                )
+            else:
+                frame = can.Message(
+                    arbitration_id=0x080,
+                    data=b"",
+                    is_extended_id=False,
+                )
+            harness.send(frame)
+
+        evidence = harness.capture.summary()
+        evidence["frames"] = harness.capture.frames()
+
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+        logger.info("Virtual-HIL evidence saved to %s", output)
+
+    logger.info(
+        "Virtual-HIL smoke test complete: %d frames",
+        evidence["frame_count"],
+    )
+    return 0
 
 
 def cmd_enumerate(bus: BusInterface, network: canopen.Network, args) -> int:

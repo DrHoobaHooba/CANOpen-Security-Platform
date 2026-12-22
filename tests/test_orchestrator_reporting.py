@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+import pytest
+import yaml
 from datetime import datetime, timedelta
 
 from canopen_security_platform.orchestrator.run_full_security_suite import SecurityTestSuite, TestResults as SuiteResults
@@ -74,3 +77,52 @@ def test_generate_html_report_handles_hidden_object_mapping(tmp_path):
     assert "0x2000" in html
     assert "State Machine Fuzzing" in html
     assert "SYNC Fuzzing" in html
+
+
+def test_config_dry_run_takes_precedence(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({
+            "safety": {
+                "mode": "read_only",
+                "dry_run": True,
+                "authorized_nodes": [],
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    suite = SecurityTestSuite(config_path=config_path)
+    assert suite.dry_run is True
+    assert suite.protocol_session.policy.mode.value == "passive"
+
+
+def test_write_execution_requires_confirmation(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({
+            "safety": {
+                "mode": "write",
+                "dry_run": False,
+                "authorized_nodes": [10],
+                "require_user_confirmation": True,
+                "confirmation_acknowledged": False,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PermissionError):
+        SecurityTestSuite(config_path=config_path)
+
+
+def test_hidden_scan_disabled_is_skipped():
+    suite = build_suite()
+    suite.config = {
+        "hidden_scanner": {"enabled": False},
+    }
+    suite.results = SuiteResults(config=suite.config)
+
+    suite._stage_hidden_od_scan()
+
+    assert any("Hidden OD Scan" in item for item in suite.results.skipped_stages)

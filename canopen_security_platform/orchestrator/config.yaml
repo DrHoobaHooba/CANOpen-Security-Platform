@@ -232,6 +232,12 @@ reporting:
   output_dir: "reports"       # Directory for generated reports
   html_report: true           # Generate HTML report
   json_export: true           # Export results as JSON
+  csv_export: true            # Export findings as CSV
+  sarif_export: true          # Export findings for CI/SARIF viewers
+  junit_export: true          # Export test results as JUnit XML
+  pdf_report: true            # Export a concise PDF summary
+  capture_export: true        # Export raw CAN evidence and timing
+  max_capture_frames: 100000  # Maximum in-memory captured frames
   embed_logs: true            # Embed logs in HTML report
   include_raw_frames: false   # Include raw CAN frames in report (verbose)
   timestamp_format: "%Y%m%d_%H%M%S"
@@ -244,8 +250,31 @@ logging:
   log_dir: "logs"
   rich_console: true          # Use rich formatting for console output
 
+# Conformance Profile Selection
+conformance:
+  profiles: ["DS301"]         # DS301, DS305, DS402
+  device_profiles: []         # CANOPEN-IO, BATTERY, TRACTION
+
+# Bounded soak and recovery testing
+soak:
+  enabled: false
+  duration_seconds: 60
+  max_iterations: 1000
+  recovery_interval_seconds: 5.0
+  require_recovery: true
+
 # Safety and Limits
 safety:
+  mode: "read_only"                 # passive, read_only, write, or destructive
+  dry_run: false                    # Record planned frames without transmitting
+  confirmation_acknowledged: false  # Required for write/destructive suite runs
+  authorized_nodes: []              # Explicit node allowlist; required for writes
+  max_frames: 10000                 # Maximum transmitted frames per run
+  allow_extended_ids: false         # Permit 29-bit CAN identifiers
+  allow_reset: false                # Permit reset-node/reset-communication commands
+  allow_pdo_write: false            # Permit writes to RPDO/TPDO configuration
+  allow_lss_configuration: false    # Permit LSS node-ID/bitrate configuration
+  require_user_confirmation: true   # Require confirmation before destructive work
   max_total_runtime_minutes: 60   # Abort if testing exceeds this duration
   emergency_stop_on_emcy: false   # Stop all testing if EMCY received
   node_health_check_interval: 30  # Check node health every N seconds during fuzzing

@@ -192,3 +192,86 @@ def test_open_uses_mock_bus(monkeypatch):
     bus = BusInterface({"interface": "pcan", "channel": "PCAN_USBBUS1", "bitrate": 250000})
     bus._open()
     assert bus.get_raw_bus() is mock_bus
+
+
+def test_passive_protocol_session_blocks_real_send(monkeypatch):
+    class LocalBus:
+        def __init__(self):
+            self.sent = []
+            self.state = can.BusState.ACTIVE
+
+        def send(self, msg, timeout=None):
+            self.sent.append(msg)
+
+        def shutdown(self):
+            return None
+
+    local_bus = LocalBus()
+    monkeypatch.setattr(
+        "canopen_security_platform.hal.bus_pcan.can.Bus",
+        lambda **kwargs: local_bus,
+    )
+
+    from canopen_security_platform.core.protocol_session import (
+        ExecutionMode,
+        ProtocolSession,
+        SafetyPolicy,
+    )
+
+    session = ProtocolSession(SafetyPolicy(mode=ExecutionMode.PASSIVE))
+    bus = BusInterface({"interface": "pcan", "channel": "PCAN_USBBUS1", "bitrate": 250000})
+    bus.attach_protocol_session(session)
+
+    bus.send(can.Message(
+        arbitration_id=0x60A,
+        data=b"\x40\x00\x10\x00\x00\x00\x00\x00",
+        is_extended_id=False,
+    ))
+
+    assert local_bus.sent == []
+    assert len(session.export_records()) == 1
+
+
+def test_read_only_halts_sdo_download(monkeypatch):
+    class LocalBus:
+        def __init__(self):
+            self.sent = []
+            self.state = can.BusState.ACTIVE
+
+        def send(self, msg, timeout=None):
+            self.sent.append(msg)
+
+        def shutdown(self):
+            return None
+
+    local_bus = LocalBus()
+    monkeypatch.setattr(
+        "canopen_security_platform.hal.bus_pcan.can.Bus",
+        lambda **kwargs: local_bus,
+    )
+
+    from canopen_security_platform.core.protocol_session import (
+        ExecutionMode,
+        ProtocolSession,
+        SafetyPolicy,
+    )
+
+    session = ProtocolSession(
+        SafetyPolicy(
+            mode=ExecutionMode.READ_ONLY,
+            authorized_nodes=frozenset({10}),
+        )
+    )
+    bus = BusInterface({"interface": "pcan", "channel": "PCAN_USBBUS1", "bitrate": 250000})
+    bus.attach_protocol_session(session)
+
+    download = can.Message(
+        arbitration_id=0x60A,
+        data=b"\x23\x00\x20\x00\x01\x00\x00\x00",
+        is_extended_id=False,
+    )
+
+    with pytest.raises(PermissionError):
+        bus.send(download)
+
+    assert local_bus.sent == []

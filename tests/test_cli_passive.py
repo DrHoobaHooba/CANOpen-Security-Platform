@@ -1,4 +1,5 @@
 import can
+import json
 
 from canopen_security_platform.cli import main as cli
 
@@ -44,3 +45,23 @@ def test_passive_enumeration_uses_hardware_listen_only(monkeypatch, tmp_path):
     assert bus_options["receive_own_messages"] is False
     assert fake_bus.closed
     assert '"10"' in output_path.read_text(encoding="utf-8")
+
+
+def test_virtual_hil_cli_smoke(monkeypatch, tmp_path):
+    output_path = tmp_path / "virtual-hil.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "cansec",
+            "--dry-run",
+            "virtual-hil",
+            "--frames",
+            "3",
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert cli.main() == 0
+    evidence = json.loads(output_path.read_text(encoding="utf-8"))
+    assert evidence["frame_count"] == 3

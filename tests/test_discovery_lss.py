@@ -1,6 +1,7 @@
 import types
 import pytest
 import canopen
+import can
 
 from canopen_security_platform.discovery.lss_scan import LSSScanner
 
@@ -75,3 +76,32 @@ def test_assign_next_available(monkeypatch):
     stats = scanner.get_statistics()
     assert stats["node_ids_assigned"] == 1
     assert scanner.get_discovered_nodes()[1] == (1, 2, 3, 4)
+
+
+def test_manual_lss_fallback_candidates(monkeypatch):
+    network = canopen.Network()
+
+    class FakeBus:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, frame):
+            self.sent.append(frame)
+
+        def recv(self, timeout=0.1):
+            if not self.sent:
+                return None
+            return can.Message(
+                arbitration_id=0x7E5,
+                data=b"\x44\x00\x00\x00\x00\x00\x00\x00",
+                is_extended_id=False,
+            )
+
+    network.bus = FakeBus()
+    scanner = LSSScanner(network)
+    scanner.lss = None
+    scanner.has_lss_master = False
+    scanner.set_scan_candidates([(1, 2, 3, 4)])
+
+    results = scanner.fast_scan(timeout=0.5)
+    assert results == [(1, 2, 3, 4)]

@@ -11,6 +11,7 @@ from typing import Optional, Iterator, Any, Dict, List, Tuple
 
 import can
 import can.exceptions
+from ..monitoring.evidence import EvidenceCapture
 
 from ..utils.logging_utils import get_logger
 
@@ -102,8 +103,28 @@ class BusInterface:
         self._max_recovery_attempts: int = 3
         self._state_check_interval: float = self.config.get("state_check_interval", 5.0)
         self._last_state_check: float = 0.0
+        self._evidence_capture: Optional[EvidenceCapture] = None
+        self._protocol_session: Optional[Any] = None
 
         logger.debug("BusInterface initialized with config: %s", self.config)
+
+    def attach_capture(self, capture: EvidenceCapture) -> None:
+        """Attach a frame-evidence capture to this bus interface."""
+        self._evidence_capture = capture
+
+    def attach_protocol_session(self, session: Any) -> None:
+        """Attach the shared safety policy that validates every TX frame."""
+        self._protocol_session = session
+
+    def detach_protocol_session(self) -> None:
+        self._protocol_session = None
+
+    def detach_capture(self) -> None:
+        self._evidence_capture = None
+
+    @property
+    def capture(self) -> Optional[EvidenceCapture]:
+        return self._evidence_capture
 
     def _get_interface(self) -> str:
         """Get the CAN interface to use."""
@@ -254,6 +275,10 @@ class BusInterface:
 
         return True
 
+    def is_healthy(self) -> bool:
+        """Return whether the underlying CAN bus is open and healthy."""
+        return self._bus is not None and self._check_bus_state()
+
     def send(self, frame: can.Message, timeout: Optional[float] = None) -> None:
         """Send a CAN frame with error recovery.
 
@@ -278,6 +303,54 @@ class BusInterface:
         if timeout <= 0:
             raise ValueError(f"timeout must be positive, got {timeout}")
 
+        if self._protocol_session is not None:
+            node_id = None
+            if 0x600 <= frame.arbitration_id <= 0x67F:
+                node_id = frame.arbitration_id - 0x600
+            elif 0x200 <= frame.arbitration_id <= 0x57F:
+                # RPDO addresses have no unambiguous node-ID mapping.
+                node_id = None
+            elif 0x700 <= frame.arbitration_id <= 0x77F:
+                node_id = frame.arbitration_id - 0x700
+
+            data = bytes(frame.data)
+            is_write = False
+            is_reset = False
+            is_pdo_write = False
+            is_lss_configuration = False
+            if 0x600 <= frame.arbitration_id <= 0x67F:
+                is_write = bool(data) and data[0] not in (0x40, 0x80)
+            elif 0x200 <= frame.arbitration_id <= 0x51F:
+                is_pdo_write = True
+                is_write = True
+            elif frame.arbitration_id == 0x000 and len(data) >= 1:
+                is_reset = data[0] in (129, 130)
+                is_write = is_reset
+            elif frame.arbitration_id in (0x7E4, 0x7E5) and data:
+                is_lss_configuration = data[0] in (0x11, 0x13, 0x15, 0x17)
+                is_write = is_lss_configuration
+
+            if self._protocol_session.policy.mode.value == "passive":
+                self._protocol_session.record_dry_run(
+                    frame,
+                    operation="hal_send",
+                    node_id=node_id,
+                )
+                if self._evidence_capture is not None:
+                    self._evidence_capture.record_tx(frame)
+                return
+            self._protocol_session.validate_frame(
+                frame,
+                operation="hal_send",
+                node_id=node_id,
+                is_write=is_write,
+                is_reset=is_reset,
+                is_pdo_write=is_pdo_write,
+                is_lss_configuration=is_lss_configuration,
+            )
+            if getattr(self._protocol_session, "stopped", False):
+                raise CANTransmitError("Protocol session emergency stop is active")
+
         # Ensure bus is open
         self._open()
 
@@ -293,6 +366,8 @@ class BusInterface:
             assert self._bus is not None
             self._bus.send(frame, timeout=timeout)
             self._tx_count += 1
+            if self._evidence_capture is not None:
+                self._evidence_capture.record_tx(frame)
 
             logger.debug(
                 "TX [0x%03X] dlc=%d data=%s",
@@ -340,6 +415,8 @@ class BusInterface:
 
             if msg is not None:
                 self._rx_count += 1
+                if self._evidence_capture is not None:
+                    self._evidence_capture.record_rx(msg)
                 logger.debug(
                     "RX [0x%03X] dlc=%d data=%s",
                     msg.arbitration_id, msg.dlc, msg.data.hex()

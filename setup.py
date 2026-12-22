@@ -9,6 +9,7 @@ setup(
     install_requires=[
         "python-can",
         "canopen",
+        "PyYAML",
     ],
     entry_points={
         "console_scripts": [

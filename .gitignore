@@ -69,6 +69,41 @@ dmypy.json
 # Logs
 *.log
 
+# Environment files and credentials
+.env
+.env.*
+*.env
+.envrc
+secrets.*
+credentials.*
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local/private configuration
+config.local.yaml
+config.*.local.yaml
+*.secret.yaml
+*.secrets.yaml
+
+# CAN captures and evidence (may contain proprietary traffic)
+*.pcap
+*.pcapng
+*.asc
+*.blf
+*.trc
+capture_*.json
+findings_*.csv
+*.sarif
+*.junit.xml
+results_*.json
+report_*.html
+report_*.pdf
+
 # CANopen fuzzing output files and test reports
 scan_results/
 fuzz_results/
